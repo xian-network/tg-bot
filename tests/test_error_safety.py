@@ -25,6 +25,7 @@ async def test_error_handler_omits_update_and_user_data():
     context = SimpleNamespace(error=ValueError('private-key-secret'), chat_data={'key':'secret'}, user_data={'key':'secret'}, bot=SimpleNamespace(send_message=AsyncMock()))
     await plugin.init_callback('sensitive update', context)
     plugin.notify.assert_awaited_once()
+    assert plugin.notify.call_args.kwargs == {'is_error': True}
     message = str(plugin.notify.call_args.args[0])
     assert 'ValueError' in message
     assert 'secret' not in message
@@ -37,7 +38,7 @@ async def test_plugin_notifications_bound_and_disable_markup():
     plugin._tgb.bot.updater.bot.send_message = sender
     await plugin.notify('😀<b>' * 5000)
     await plugin.notify('😀<b>' * 5000)
-    assert sender.await_count == 1
+    assert sender.await_count == 2  # Ordinary strings are never deduplicated.
     assert sender.call_args.kwargs['parse_mode'] is None
     assert len(sender.call_args.kwargs['text'].encode('utf-16-le')) // 2 <= 4000
 
@@ -56,16 +57,3 @@ async def test_generic_notification_errors_are_type_only_and_failures_log_once()
     assert plugin.log.error.call_count == 1
     assert plugin.log.warning.call_count == 0
     assert 'private-token-in-url' not in str(plugin.log.mock_calls)
-
-
-async def test_application_installs_persistent_global_gate(monkeypatch, tmp_path):
-    import main
-    from telegram_safety import PersistentCooldown
-
-    monkeypatch.chdir(tmp_path)
-    bot = main.TelegramBot()
-    bot.load_plugins = AsyncMock(side_effect=RuntimeError('stop before network'))
-    bot.shutdown = AsyncMock()
-    monkeypatch.setattr(main, 'WebAppWrapper', lambda **kwargs: None)
-    await bot.run(SimpleNamespace(get=lambda *args: None), '123456:fake-token')
-    assert isinstance(bot.bot.bot.rate_limiter, PersistentCooldown)

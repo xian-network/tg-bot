@@ -10,7 +10,6 @@ from types import ModuleType
 from loguru import logger
 from dotenv import load_dotenv
 from telegram.error import InvalidToken, RetryAfter
-from telegram_safety import PersistentCooldown
 from telegram.constants import ParseMode
 from telegram.ext import Application, Defaults
 from config import ConfigManager
@@ -110,7 +109,6 @@ class TelegramBot:
                 Application.builder()
                 .defaults(Defaults(parse_mode=ParseMode.HTML))
                 .token(token)
-                .rate_limiter(PersistentCooldown(Path('dat/telegram-cooldown.json')))
                 .build()
             )
 
@@ -129,8 +127,11 @@ class TelegramBot:
                     chat_id=self.cfg.get('admin_tg_id'),
                     text=f'{con.ROBOT} Bot is up and running!'
                 )
-            except RetryAfter:
-                logger.warning('Startup notification suppressed during Telegram cooldown')
+            except RetryAfter as error:
+                logger.warning('Startup notification throttled; waiting before initialization')
+                duration = error.retry_after
+                seconds = duration.total_seconds() if hasattr(duration, 'total_seconds') else duration
+                await asyncio.sleep(float(seconds) + 1)
             except InvalidToken:
                 logger.error('Invalid Telegram bot token')
                 await self.shutdown()

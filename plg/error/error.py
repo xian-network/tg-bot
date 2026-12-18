@@ -13,7 +13,7 @@ class Error(TGBFPlugin):
     async def init_callback(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Never turn throttling or private update data into another Telegram alert."""
         if isinstance(context.error, RetryAfter):
-            return  # The application-wide limiter already persisted the deadline.
+            return  # Never turn flood control into another Telegram request.
         frames = traceback.extract_tb(context.error.__traceback__)
         origin = frames[-1] if frames else None
         location = (
@@ -22,4 +22,4 @@ class Error(TGBFPlugin):
         )
         message = f'Update failed: {type(context.error).__name__}; origin={location}'
         self.log.error(message)
-        await self.notify(message)
+        await self.notify(message, is_error=True)

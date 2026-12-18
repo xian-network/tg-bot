@@ -805,14 +805,15 @@ class TGBFPlugin:
                 datetime.utcnow() + timedelta(seconds=after_secs),
                 data=f"{message.chat_id}_{message.message_id}")
 
-    async def _send_admin_alert(self, msg: str) -> bool:
+    async def _send_admin_alert(self, msg: str, *, is_error: bool = False) -> bool:
         admin = self.cfg_global.get('admin_tg_id')
         try:
             alerts = getattr(self.tgb, '_admin_alerts', None)
             if alerts is None:
                 alerts = self.tgb._admin_alerts = AdminAlerts(clock=monotonic)
             return await alerts.send(
-                self.tgb.bot.updater.bot.send_message, admin, f"{c.ALERT} {msg}"
+                self.tgb.bot.updater.bot.send_message, admin, f"{c.ALERT} {msg}",
+                is_error=is_error,
             )
         except asyncio.CancelledError:
             raise
@@ -821,12 +822,12 @@ class TGBFPlugin:
             return False
         return True
 
-    async def notify(self, msg: str | Exception) -> bool:
-        """Notify the admin, rate-limiting identical exception alerts."""
+    async def notify(self, msg: str | Exception, *, is_error: bool = False) -> bool:
+        """Deliver ordinary feedback; rate-limit exceptions or explicit error alerts."""
         if isinstance(msg, RetryAfter):
             return False
         if not isinstance(msg, Exception):
-            return await self._send_admin_alert(msg)
+            return await self._send_admin_alert(msg, is_error=is_error)
 
         frames = traceback.extract_tb(msg.__traceback__)
         origin = frames[-1] if frames else None
@@ -883,7 +884,7 @@ class TGBFPlugin:
             notification_state[alert_key] = {"last_sent": now, "suppressed": 0}
             cancelled_error = None
             try:
-                sent = await self._send_admin_alert(alert_message)
+                sent = await self._send_admin_alert(alert_message, is_error=True)
             except asyncio.CancelledError as exc:
                 sent = None
                 cancelled_error = exc
