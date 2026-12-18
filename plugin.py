@@ -28,6 +28,8 @@ from telegram.ext import CallbackContext, BaseHandler, Job, CallbackQueryHandler
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit, urlunsplit
 from config import ConfigManager, ConfigError
+from telegram.error import RetryAfter
+from telegram_safety import AdminAlerts
 
 if TYPE_CHECKING:
     from main import TelegramBot
@@ -43,7 +45,9 @@ def _redact_url_for_log(url: str) -> str:
         if ":" in hostname:
             hostname = f"[{hostname}]"
         netloc = f"{hostname}:{parsed.port}" if parsed.port else hostname
-        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+        # Only canonical, non-secret paths are useful in routine diagnostics.
+        path = parsed.path if parsed.path in ('', '/', '/graphql') else '/<redacted>'
+        return urlunsplit((parsed.scheme[:8], netloc[:200], path, '', ''))[:256]
     except (TypeError, ValueError):
         return "<invalid-endpoint>"
 
@@ -65,7 +69,7 @@ def _graphql_operation(query: str) -> tuple[str, str]:
     )
     if not operation_match:
         return "anonymous", "anonymous"
-    return operation_match.group(1), operation_match.group(2)
+    return operation_match.group(1), operation_match.group(2)[:64]
 
 
 @dataclass(slots=True, frozen=True)
@@ -124,26 +128,39 @@ class GraphQLRequestError(RuntimeError):
         self.errors = errors
 
         details = []
-        for error in errors:
+        for error in errors[:3]:
             if not isinstance(error, dict):
-                details.append(str(error))
+                details.append('upstream error (detail omitted)')
                 continue
 
-            detail = str(error.get("message", error))
-            path = error.get("path")
-            extensions = error.get("extensions")
-            code = extensions.get("code") if isinstance(extensions, dict) else None
-            if path:
-                detail += f" (path={'.'.join(str(part) for part in path)})"
-            if code:
-                detail += f" (code={code})"
+            # Remote error text can echo query values, credentials, or SQL.
+            # Keep known operational diagnostics; never dump arbitrary bodies.
+            message = str(error.get('message', ''))
+            safe_messages = {
+                'canceling statement due to statement timeout',
+                'database connection was closed',
+            }
+            safe_generated = len(message) <= 240 and re.fullmatch(
+                r'HTTP status \d{3}|request timed out after [\d.]+s on \d+ attempts?'
+                r'|request/response failure \([A-Za-z]+\)', message
+            )
+            detail = message if message in safe_messages or safe_generated else 'upstream error (detail omitted)'
+            path = error.get('path')
+            extensions = error.get('extensions')
+            code = extensions.get('code') if isinstance(extensions, dict) else None
+            if isinstance(path, list):
+                safe_path = '.'.join(str(part) for part in path[:5])[:160]
+                if re.fullmatch(r'[_A-Za-z0-9.]+', safe_path):
+                    detail += f' (path={safe_path})'
+            if code and re.fullmatch(r'[_A-Za-z0-9]{1,64}', str(code)):
+                detail += f' (code={code})'
             details.append(detail)
 
         context = (
-            f"plugin={plugin} operation={operation} "
-            f"endpoint={_redact_url_for_log(endpoint)} status={status}"
+            f"plugin={str(plugin)[:64]} operation={str(operation)[:64]} "
+            f"endpoint={_redact_url_for_log(endpoint)} status={str(status)[:16]}"
         )
-        super().__init__(f"GraphQL request failed [{context}]: {'; '.join(details)}")
+        super().__init__((f"GraphQL request failed [{context}]: {'; '.join(details)}")[:1800])
 
 
 class TGBFPlugin:
@@ -791,16 +808,23 @@ class TGBFPlugin:
     async def _send_admin_alert(self, msg: str) -> bool:
         admin = self.cfg_global.get('admin_tg_id')
         try:
-            await self.tgb.bot.updater.bot.send_message(admin, f"{c.ALERT} {msg}")
+            alerts = getattr(self.tgb, '_admin_alerts', None)
+            if alerts is None:
+                alerts = self.tgb._admin_alerts = AdminAlerts(clock=monotonic)
+            return await alerts.send(
+                self.tgb.bot.updater.bot.send_message, admin, f"{c.ALERT} {msg}"
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.log.error(f"Not possible to notify admin id '{admin}': {exc}")
+            self.log.error(f"Admin notification failed: {type(exc).__name__}")
             return False
         return True
 
     async def notify(self, msg: str | Exception) -> bool:
         """Notify the admin, rate-limiting identical exception alerts."""
+        if isinstance(msg, RetryAfter):
+            return False
         if not isinstance(msg, Exception):
             return await self._send_admin_alert(msg)
 
@@ -811,7 +835,9 @@ class TGBFPlugin:
             if origin else "unavailable"
         )
         exception_type = type(msg).__name__
-        detail = str(msg).strip() or "<no message>"
+        # Only this structured exception has an audited, bounded formatter.
+        # Arbitrary exceptions may embed keys, query values, or credential URLs.
+        detail = str(msg) if type(msg) is GraphQLRequestError else '<detail omitted>'
         alert_message = (
             f"plugin={self.name} exception={exception_type}: {detail} "
             f"origin={origin_text}"
@@ -836,12 +862,7 @@ class TGBFPlugin:
                     and now - previous_alert["last_sent"] < self.NOTIFY_COOLDOWN_SECONDS
             ):
                 previous_alert["suppressed"] += 1
-                self.log.warning(
-                    f"Suppressed duplicate admin alert [plugin={self.name} "
-                    f"exception={exception_type} origin={origin_text} "
-                    f"fingerprint={alert_key[:12]} "
-                    f"count={previous_alert['suppressed']}]"
-                )
+                # Count silently; one summary is included when the window expires.
                 return True
 
             suppressed = previous_alert["suppressed"] if previous_alert else 0

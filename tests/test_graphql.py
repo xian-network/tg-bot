@@ -7,6 +7,37 @@ from aiohttp import web
 from plugin import GraphQLRequestError, TGBFPlugin, _redact_url_for_log
 
 
+def test_graphql_caps_all_fields_and_redacts_secret_paths():
+    huge = '9' * 10000
+    error = GraphQLRequestError(
+        plugin=huge, operation=huge,
+        endpoint='https://' + huge + '.example.com/private-api-key/graphql',
+        status=200,
+        errors=[{'message': f'request timed out after {huge}s on {huge} attempts'}],
+    )
+    message = str(error)
+    assert len(message) <= 1800
+    assert 'private-api-key' not in message
+    assert huge not in message
+    assert 'private-api-key' not in _redact_url_for_log('https://example.com/private-api-key/graphql')
+    assert len(_redact_url_for_log('https://' + huge + '.example.com/graphql')) <= 256
+
+
+def test_graphql_error_bounds_and_omits_untrusted_detail():
+    error = GraphQLRequestError(
+        plugin='chart', operation='GetPairs',
+        endpoint='https://user:password@example.com/graphql?token=secret', status=200,
+        errors=[{'message': 'private-key-secret' * 1000, 'path': ['allEvents'],
+                 'extensions': {'code': '57014', 'exception': 'private-key-secret'}}] * 100,
+    )
+    assert len(str(error)) < 2000
+    assert 'private-key-secret' not in str(error)
+    assert 'password' not in str(error)
+    assert 'token=secret' not in str(error)
+    assert '57014' in str(error)
+    assert 'allEvents' in str(error)
+
+
 @asynccontextmanager
 async def graphql_server(payload: dict, status: int = 200):
     async def handle_graphql(request: web.Request) -> web.Response:

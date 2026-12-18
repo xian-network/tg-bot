@@ -16,12 +16,12 @@ class FakeTelegramBot:
     def __init__(self):
         self.messages = []
 
-    async def send_message(self, chat_id, text):
+    async def send_message(self, chat_id, text, **kwargs):
         self.messages.append((chat_id, text))
 
 
 class CancellingTelegramBot(FakeTelegramBot):
-    async def send_message(self, chat_id, text):
+    async def send_message(self, chat_id, text, **kwargs):
         raise plugin_module.asyncio.CancelledError
 
 
@@ -32,7 +32,7 @@ class FailingFirstTelegramBot(FakeTelegramBot):
         self.release = plugin_module.asyncio.Event()
         self.attempts = 0
 
-    async def send_message(self, chat_id, text):
+    async def send_message(self, chat_id, text, **kwargs):
         self.attempts += 1
         if self.attempts == 1:
             self.started.set()
@@ -102,7 +102,7 @@ async def test_notify_bounds_unique_exception_fingerprints(monkeypatch):
     assert len(plugin._notification_state) <= 256
 
 
-async def test_concurrent_duplicate_retries_after_first_send_fails():
+async def test_concurrent_duplicate_is_suppressed_after_first_send_fails():
     plugin, _ = build_plugin()
     sender = FailingFirstTelegramBot()
     plugin._tgb.bot.updater.bot = sender
@@ -118,5 +118,5 @@ async def test_concurrent_duplicate_retries_after_first_send_fails():
     sender.release.set()
     assert await first is False
     assert await second is True
-    assert sender.attempts == 2
-    assert len(sender.messages) == 1
+    assert sender.attempts == 1
+    assert len(sender.messages) == 0
